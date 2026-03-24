@@ -4,7 +4,9 @@ import torch
 from torch.autograd import Variable
 import torch.optim as optim
 
-import rnn
+import rnn as rnn_lstm
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 start_token = 'G'
 end_token = 'E'
@@ -76,7 +78,7 @@ def process_poems2(file_name):
                     poems.append(content)
                     # content = ''
             except ValueError as e:
-                # print("error")
+                print("error")
                 pass
     # 按诗的字数排序
     poems = sorted(poems, key=lambda line: len(line))
@@ -121,8 +123,8 @@ def generate_batch(batch_size, poems_vec, word_to_int):
 
 def run_training():
     # 处理数据集
-    # poems_vector, word_to_int, vocabularies = process_poems2('./tangshi.txt')
-    poems_vector, word_to_int, vocabularies = process_poems1('./poems.txt')
+    poems_vector, word_to_int, vocabularies = process_poems2('./tangshi.txt')
+    #poems_vector, word_to_int, vocabularies = process_poems1('./poems.txt')
     # 生成batch
     print("finish  loadding data")
     BATCH_SIZE = 100
@@ -135,7 +137,7 @@ def run_training():
     optimizer=optim.RMSprop(rnn_model.parameters(), lr=0.01)
 
     loss_fun = torch.nn.NLLLoss()
-    # rnn_model.load_state_dict(torch.load('./poem_generator_rnn'))  # if you have already trained your model you can load it by this line.
+    rnn_model.load_state_dict(torch.load('./poem_generator_rnn'))  # if you have already trained your model you can load it by this line.
 
     for epoch in range(30):
         batches_inputs, batches_outputs = generate_batch(BATCH_SIZE, poems_vector, word_to_int)
@@ -168,6 +170,57 @@ def run_training():
                 torch.save(rnn_model.state_dict(), './poem_generator_rnn')
                 print("finish  save model")
 
+def run_training_with_GPU():
+    poems_vector, word_to_int, vocabularies = process_poems1('./poems.txt')
+    print("finish loading data")
+    BATCH_SIZE = 100
+
+    torch.manual_seed(5)
+    # 将模型移动到GPU
+    word_embedding = rnn_lstm.word_embedding(vocab_length=len(word_to_int) + 1, embedding_dim=100).to(device)
+    rnn_model = rnn_lstm.RNN_model(
+        batch_sz=BATCH_SIZE,
+        vocab_len=len(word_to_int) + 1,
+        word_embedding=word_embedding,
+        embedding_dim=100,
+        lstm_hidden_dim=128
+    ).to(device)  # 模型迁移到GPU
+
+    optimizer = optim.RMSprop(rnn_model.parameters(), lr=0.01)
+    loss_fun = torch.nn.NLLLoss()
+
+    for epoch in range(30):
+        batches_inputs, batches_outputs = generate_batch(BATCH_SIZE, poems_vector, word_to_int)
+        n_chunk = len(batches_inputs)
+        for batch in range(n_chunk):
+            batch_x = batches_inputs[batch]
+            batch_y = batches_outputs[batch]
+
+            loss = 0
+            for index in range(BATCH_SIZE):
+                x = np.array(batch_x[index], dtype=np.int64)
+                y = np.array(batch_y[index], dtype=np.int64)
+                # 数据迁移到GPU
+                x = Variable(torch.from_numpy(np.expand_dims(x, axis=1))).to(device)
+                y = Variable(torch.from_numpy(y)).to(device)
+                pre = rnn_model(x)
+                loss += loss_fun(pre, y)
+                if index == 0:
+                    _, pre = torch.max(pre, dim=1)
+                    #print('prediction', pre.data.cpu().tolist())  # 输出时移回CPU
+                    #print('b_y       ', y.data.cpu().tolist())
+                    #print('*' * 30)
+            loss = loss / BATCH_SIZE
+            if batch % 50 == 0:
+                print("epoch  ", epoch, 'batch number', batch, "loss is: ", loss.data.cpu().tolist())
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm(rnn_model.parameters(), 1)
+            optimizer.step()
+
+            if batch % 200 == 0:
+                torch.save(rnn_model.state_dict(), './poem_generator_rnn')
+                print("finish save model")
 
 
 def to_word(predict, vocabs):  # 预测的结果转化成汉字
@@ -192,8 +245,8 @@ def pretty_print_poem(poem):  # 令打印的结果更工整
 
 
 def gen_poem(begin_word):
-    # poems_vector, word_int_map, vocabularies = process_poems2('./tangshi.txt')  #  use the other dataset to train the network
-    poems_vector, word_int_map, vocabularies = process_poems1('./poems.txt')
+    poems_vector, word_int_map, vocabularies = process_poems2('./tangshi.txt')  #  use the other dataset to train the network
+    #poems_vector, word_int_map, vocabularies = process_poems1('./poems.txt')
     word_embedding = rnn_lstm.word_embedding(vocab_length=len(word_int_map) + 1, embedding_dim=100)
     rnn_model = rnn_lstm.RNN_model(batch_sz=64, vocab_len=len(word_int_map) + 1, word_embedding=word_embedding,
                                    embedding_dim=100, lstm_hidden_dim=128)
@@ -204,30 +257,71 @@ def gen_poem(begin_word):
 
     poem = begin_word
     word = begin_word
-    while word != end_token:
-        input = np.array([word_int_map[w] for w in poem],dtype= np.int64)
+    max_length=30
+    while len(poem) < max_length and word != end_token:
+        input = np.array([word_int_map[w] for w in poem], dtype=np.int64)
         input = Variable(torch.from_numpy(input))
         output = rnn_model(input, is_test=True)
         word = to_word(output.data.tolist()[-1], vocabularies)
         poem += word
-        # print(word)
-        # print(poem)
+    # 去掉末尾的 end_token
+    if poem.endswith(end_token):
+        poem = poem[:-1]
+    return poem
+
+def gen_poem_with_GPU(begin_word):
+    poems_vector, word_int_map, vocabularies = process_poems1('./poems.txt')
+    # 加载模型到GPU
+    word_embedding = rnn_lstm.word_embedding(vocab_length=len(word_int_map) + 1, embedding_dim=100).to(device)
+    rnn_model = rnn_lstm.RNN_model(
+        batch_sz=64,
+        vocab_len=len(word_int_map) + 1,
+        word_embedding=word_embedding,
+        embedding_dim=100,
+        lstm_hidden_dim=128
+    ).to(device)
+    rnn_model.load_state_dict(torch.load('./poem_generator_rnn', map_location=device))  # 加载时指定设备
+
+    poem = begin_word
+    word = begin_word
+    while word != end_token:
+        input = np.array([word_int_map[w] for w in poem], dtype=np.int64)
+        # 数据迁移到GPU
+        input = Variable(torch.from_numpy(input)).to(device)
+        output = rnn_model(input, is_test=True)
+        word = to_word(output.data.cpu().numpy()[-1], vocabularies)  # 输出移回CPU处理
+        poem += word
         if len(poem) > 30:
             break
     return poem
 
+  # 如果不是训练阶段 ，请注销这一行 。 网络训练时间很长。
+
+if torch.cuda.is_available():
+
+    run_training_with_GPU()
+
+    pretty_print_poem(gen_poem_with_GPU("日"))
+    pretty_print_poem(gen_poem_with_GPU("红"))
+    pretty_print_poem(gen_poem_with_GPU("山"))
+    pretty_print_poem(gen_poem_with_GPU("夜"))
+    pretty_print_poem(gen_poem_with_GPU("湖"))
+    pretty_print_poem(gen_poem_with_GPU("湖"))
+    pretty_print_poem(gen_poem_with_GPU("湖"))
+    pretty_print_poem(gen_poem_with_GPU("君"))
+else:
+
+    run_training()
+
+    pretty_print_poem(gen_poem("日"))
+    pretty_print_poem(gen_poem("红"))
+    pretty_print_poem(gen_poem("山"))
+    pretty_print_poem(gen_poem("夜"))
+    pretty_print_poem(gen_poem("湖"))
+    pretty_print_poem(gen_poem("湖"))
+    pretty_print_poem(gen_poem("湖"))
+    pretty_print_poem(gen_poem("君"))
 
 
-run_training()  # 如果不是训练阶段 ，请注销这一行 。 网络训练时间很长。
-
-
-pretty_print_poem(gen_poem("日"))
-pretty_print_poem(gen_poem("红"))
-pretty_print_poem(gen_poem("山"))
-pretty_print_poem(gen_poem("夜"))
-pretty_print_poem(gen_poem("湖"))
-pretty_print_poem(gen_poem("湖"))
-pretty_print_poem(gen_poem("湖"))
-pretty_print_poem(gen_poem("君"))
 
 
